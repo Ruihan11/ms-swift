@@ -4,6 +4,7 @@ from typing import List
 
 
 class LLMTemplateType:
+    lfm3 = 'lfm3'
     chatml = 'chatml'
     default = 'default'
     dummy = 'dummy'
@@ -35,6 +36,8 @@ class LLMTemplateType:
     sus = 'sus'
     gpt_oss = 'gpt_oss'
     seed_oss = 'seed_oss'
+    flint = 'flint'
+    nanbeige = 'nanbeige'
 
     minimax = 'minimax'
     minimax_m1 = 'minimax_m1'
@@ -76,6 +79,7 @@ class LLMTemplateType:
 
     openbuddy = 'openbuddy'
     openbuddy2 = 'openbuddy2'
+    openbuddy_v18 = 'openbuddy_v18'
     baichuan = 'baichuan'
     baichuan_m1 = 'baichuan_m1'
     minicpm = 'minicpm'
@@ -134,9 +138,12 @@ class LLMTemplateType:
     youtu_llm = 'youtu_llm'
     olmoe = 'olmoe'
     olmoe_0924 = 'olmoe_0924'
+    olmo3 = 'olmo3'
     spark2_5 = 'spark2_5'
 
     generic_decision = 'generic_decision'
+    d3 = 'd3'
+    laya = 'laya'
 
 
 class RMTemplateType:
@@ -144,6 +151,8 @@ class RMTemplateType:
 
 
 class MLLMTemplateType:
+    lfm3_vl = 'lfm3_vl'
+    inkling2_loop = 'inkling2_loop'
     moss_vl = 'moss_vl'
     qwen_vl = 'qwen_vl'
     qwen_audio = 'qwen_audio'
@@ -158,14 +167,20 @@ class MLLMTemplateType:
     qwen3_vl_emb = 'qwen3_vl_emb'
     qwen3_vl_reranker = 'qwen3_vl_reranker'
     qwen3_5 = 'qwen3_5'
+    qwen3_5_nothinking = 'qwen3_5_nothinking'
     qwen3_8 = 'qwen3_8'
+    qwen4_moe = 'qwen4_moe'
     qwen3_5_emb = 'qwen3_5_emb'
     wemm_embedding = 'wemm_embedding'
+    wemm_video = 'wemm_video'
 
     jev = 'jev'
     clef = 'clef'
     omnijev = 'omnijev'
     kev = 'kev'
+    thx02 = 'thx02'
+    startlux = 'startlux'
+    h2o = 'h2o'
 
     qwen2_gme = 'qwen2_gme'
     qvq = 'qvq'
@@ -176,6 +191,7 @@ class MLLMTemplateType:
     ovis_ocr2 = 'ovis_ocr2'
     mimo_vl = 'mimo_vl'
     mimo_v2 = 'mimo_v2'
+    mimo_v2_6 = 'mimo_v2_6'
     midashenglm = 'midashenglm'
 
     llama3_1_omni = 'llama3_1_omni'
@@ -240,6 +256,7 @@ class MLLMTemplateType:
     minicpmv4_5 = 'minicpmv4_5'
     minicpmv4_6 = 'minicpmv4_6'
     minicpmv4_7 = 'minicpmv4_7'
+    minicpm_ocr = 'minicpm_ocr'
     minicpmo = 'minicpmo'
     minicpmo4_5 = 'minicpmo4_5'
 
@@ -297,9 +314,11 @@ class MLLMTemplateType:
     step3_vl = 'step3_vl'
     minimax_m3_vl = 'minimax_m3_vl'
     muse_glimmer = 'muse_glimmer'
+    muse_glimmer_1_5 = 'muse_glimmer_1_5'
     monkeyocrv2 = 'monkeyocrv2'
 
     nemotron_h_omni = 'nemotron_h_omni'
+    nemo_speechlm = 'nemo_speechlm'
 
 
 class TemplateType(LLMTemplateType, MLLMTemplateType, RMTemplateType):

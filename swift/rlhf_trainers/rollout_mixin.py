@@ -375,7 +375,8 @@ class RolloutTrainerMixin(BaseRolloutTrainerMixin, RLHFTrainerMixin):
         self.use_fast_infer = args.use_vllm
         # Initialize default values
         self.enable_offload = False
-        self.use_gym_env = False
+        explicit_use_gym_env = getattr(args, 'use_gym_env', None)
+        self.use_gym_env = bool(explicit_use_gym_env)
         self.enable_server_multi_turn = False
         self.rollout_enable_lora = False
         self.vllm_use_async_engine = False
@@ -407,13 +408,10 @@ class RolloutTrainerMixin(BaseRolloutTrainerMixin, RLHFTrainerMixin):
             raise ValueError('rollout_importance_sampling_mode is not supported in vLLM version < 0.10.2, '
                              'please update vLLM to 0.10.2 or later.')
 
-        explicit_use_gym_env = getattr(args, 'use_gym_env', None)
-        if explicit_use_gym_env is not None:
-            self.use_gym_env = bool(explicit_use_gym_env)
-
         if self.vllm_mode == 'server':
             if self.accelerator.is_main_process:
-                self.vllm_client.get_engine_type()
+                from swift.rlhf_trainers.utils import check_rollout_truncation_config
+                check_rollout_truncation_config(self.template, self.vllm_client.get_engine_type())
                 self.vllm_client.reset_mm_cache()
                 vllm_use_async_engine = [self.vllm_client.use_async_engine]
                 enable_multi_turn = [self.vllm_client.enable_multi_turn]

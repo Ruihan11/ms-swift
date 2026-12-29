@@ -35,14 +35,13 @@ from trl import GRPOTrainer as HFGRPOTrainer
 from trl.models import prepare_deepspeed
 from trl.trainer import grpo_trainer
 from trl.trainer.grpo_trainer import RepeatSampler, nanmax, nanmin
-from trl.trainer.utils import selective_log_softmax
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from swift.dataset import RowPreprocessor
 from swift.rewards import orms, rm_plugins
 from swift.rl_core.advantage import (apply_rlsd_reweight, compute_advantages, compute_advantages_dynamic,
-                                     compute_reward_metrics, compute_sdar_loss, compute_teacher_kl_per_token,
-                                     expand_advantage_to_per_token)
+                                     compute_reference_kl_per_token, compute_reward_metrics, compute_sdar_loss,
+                                     compute_teacher_kl_per_token, expand_advantage_to_per_token)
 from swift.rl_core.data import GRPOBatch, GRPOSample
 from swift.rl_core.grpo_algorithm import score_completions
 from swift.rlhf_trainers.gkd_helpers import (assemble_teacher_completion_logprobs, build_opsd_samples,
@@ -59,7 +58,7 @@ from .rollout_mixin import DataType, RolloutTrainerMixin, SyncRefModelCallback
 from .utils import (_ForwardRedirection, collate_to_grpo_micro_batch, compute_chord_loss, encode_sample,
                     get_even_process_data, identity_data_collator, load_pil_img, make_chord_sft_dataset,
                     pad_logps_back_to_batch, patch_save_last_checkpoint, profiling_context, profiling_decorator,
-                    replace_assistant_response_with_ids, swanlab_get_run)
+                    replace_assistant_response_with_ids, selective_log_softmax, swanlab_get_run)
 
 try:
     from trl.trainer.utils import entropy_from_logits
@@ -167,12 +166,15 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
         return identity_data_collator
 
     def _get_train_sampler(self, train_dataset=None):
-        if self.template.sequence_parallel_size > 1:
+        resample_mode = getattr(self, '_resample_mode', False)
+        if self.template.sequence_parallel_size > 1 or resample_mode:
+            repeat_count = (1 if resample_mode else self.num_iterations * self.args.steps_per_generation
+                            * sequence_parallel.world_size)
             return RepeatSampler(
                 data_source=train_dataset or self.train_dataset,
                 mini_repeat_count=self.num_generations,
                 batch_size=self.args.generation_batch_size // self.num_generations,
-                repeat_count=self.num_iterations * self.args.steps_per_generation * sequence_parallel.world_size,
+                repeat_count=repeat_count,
                 shuffle=self.shuffle_dataset,
                 seed=self.args.seed,
             )
@@ -840,9 +842,19 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
         origin_data = inputs.get('_origin_data')
         if self.use_liger_loss:
             unwrapped_model = self.accelerator.unwrap_model(model)
-            loss = self._forward_redirection(
-                model, unwrapped_model,
-                lambda *_, **__: self.compute_liger_loss(unwrapped_model, model_inputs, grpo_batch), **model_inputs)
+
+            def liger_loss(*_, **encoded_inputs):
+                # For multimodal models, the template's pre-forward hook has already turned `input_ids` and
+                # `pixel_values` into `inputs_embeds`, running the vision encoder once on every rank (with a
+                # dummy image for text-only samples). Use its output: running the vision encoder again only on
+                # the ranks that hold images desyncs the ZeRO-3 parameter all-gathers on mixed text/image data.
+                if self.is_multimodal and 'inputs_embeds' in encoded_inputs:
+                    # `input_ids` is still needed to select the completion tokens.
+                    encoded_inputs['input_ids'] = model_inputs['input_ids']
+                    return self.compute_liger_loss(unwrapped_model, encoded_inputs, grpo_batch)
+                return self.compute_liger_loss(unwrapped_model, model_inputs, grpo_batch)
+
+            loss = self._forward_redirection(model, unwrapped_model, liger_loss, **model_inputs)
             if self.model.training and self.chord_sft_iterator is not None:
                 loss = compute_chord_loss(self, grpo_loss=loss)
             return loss
@@ -964,8 +976,7 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
         per_token_kl = None
         if self.beta != 0.0 and not self.kl_in_reward:
             ref_per_token_logps = grpo_batch.ref_per_token_logps
-            safe_ratio = torch.clamp(ref_per_token_logps - per_token_logps, min=-20, max=20)
-            per_token_kl = torch.clamp(torch.exp(safe_ratio) - safe_ratio - 1, min=-10, max=10)
+            per_token_kl = compute_reference_kl_per_token(ref_per_token_logps, per_token_logps)
 
         advantages = grpo_batch.advantages
         old_per_token_logps = (
@@ -1744,6 +1755,9 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
                 input_ids=model_inputs['input_ids'], attention_mask=model_inputs['attention_mask']).last_hidden_state
         else:
             forward_inputs = dict(model_inputs)
+            if 'inputs_embeds' in forward_inputs:
+                # The model accepts either `input_ids` or `inputs_embeds`, not both.
+                forward_inputs.pop('input_ids', None)
             if 'logits_to_keep' in self.model_kwarg_keys:
                 forward_inputs['logits_to_keep'] = logits_to_keep + 1
 
@@ -2295,14 +2309,20 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
                     yield x
 
         @contextmanager
-        def seed_context():
-            # Use a different seed to ensure the resample dataset does not overlap with train_dataset
+        def resample_context():
+            # Use a different seed to ensure the resample dataset does not overlap with train_dataset,
+            # and disable RepeatSampler batch repetition when drawing resample batches.
             seed = self.args.seed
-            self.args.seed = seed + 1
-            yield
-            self.args.seed = seed
+            origin_resample_mode = getattr(self, '_resample_mode', False)
+            try:
+                self.args.seed = seed + 1
+                self._resample_mode = True
+                yield
+            finally:
+                self.args.seed = seed
+                self._resample_mode = origin_resample_mode
 
-        with seed_context():
+        with resample_context():
             if self.args.dynamic_sample:
                 self.dynamic_resample_iterator = cyclic_iter(self.get_train_dataloader())
 

@@ -4,7 +4,6 @@ import copy
 import dataclasses
 import importlib
 import inspect
-import megatron.core
 import numpy as np
 import os
 import random
@@ -12,7 +11,7 @@ import torch
 from argparse import Namespace
 from contextlib import contextmanager
 from datetime import timedelta
-from mcore_bridge import set_random_seed, split_cp_inputs, unwrap_model
+from mcore_bridge import set_random_seed, split_cp_inputs
 from megatron.core import dist_checkpointing, mpu, parallel_state, tensor_parallel
 from megatron.core.dist_checkpointing.mapping import ShardedObject
 from megatron.core.dist_checkpointing.strategies.fully_parallel import (FullyParallelLoadStrategyWrapper,
@@ -26,12 +25,11 @@ from megatron.core.fusions.fused_bias_gelu import bias_gelu
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.core.transformer.module import Float16Module
-from megatron.core.utils import get_torch_version, is_te_min_version, is_torch_min_version
-from packaging import version
+from megatron.core.utils import get_torch_version, is_te_min_version, is_torch_min_version, unwrap_model
 from transformers.utils import is_torch_npu_available
 from typing import Any, Callable, Dict, Optional
 
-from swift.utils import check_json_format, get_logger, init_process_group, is_master, set_device
+from swift.utils import check_json_format, get_logger, init_process_group, is_master, safe_snapshot_download, set_device
 from . import megatron_fsdp_checkpoint as fsdp_checkpoint
 from .patcher import patch_merge_fn
 
@@ -47,8 +45,6 @@ except ImportError:
     HAVE_ASYNC_UTILS = False
 
 logger = get_logger()
-
-mcore_017 = version.parse(megatron.core.__version__) >= version.parse('0.17.0rc0')
 
 
 @contextmanager
@@ -195,10 +191,6 @@ def _optimizer_sharded_state_dict(optimizer, state_dict, optim_sd_kwargs):
 
 
 def _load_optimizer_state_dict(optimizer, state_dict):
-    if is_torch_npu_available():
-        from swift.model.npu_patch.megatron_checkpoint import load_optimizer_state_dict
-        load_optimizer_state_dict(optimizer, state_dict)
-        return
     optimizer.load_state_dict(state_dict)
 
 
@@ -331,7 +323,7 @@ def save_mcore_checkpoint(
     models = unwrap_model(models)
     fsdp_dtensor = bool(models) and getattr(args, 'use_megatron_fsdp', False)
     if fsdp_dtensor and args.async_save:
-        raise ValueError('Megatron-FSDP fsdp_dtensor checkpoint does not support async_save in Megatron-Core 0.16.')
+        raise ValueError('Megatron-FSDP fsdp_dtensor checkpoint does not support async_save.')
     rng_state = (
         _get_rng_state(
             fsdp_dtensor=fsdp_dtensor,
@@ -370,11 +362,7 @@ def save_mcore_checkpoint(
         fsdp_checkpoint.save_checkpoint(args, state_dict, models[0], checkpoint_dir)
         async_save_request = None
     else:
-        if mcore_017:
-            save_strategy = TorchDistSaveShardedStrategy()
-        else:
-            from megatron.core.dist_checkpointing.serialization import get_default_save_sharded_strategy
-            save_strategy = get_default_save_sharded_strategy()
+        save_strategy = TorchDistSaveShardedStrategy()
         save_strategy = FullyParallelSaveStrategyWrapper(
             save_strategy,
             mpu.get_data_parallel_group(with_context_parallel=True),
@@ -399,6 +387,7 @@ def save_mcore_checkpoint(
 
         tracker_path = os.path.join(output_dir, 'latest_checkpointed_iteration.txt')
         try:
+            # `open_file` was dropped in 0.19; later releases only ship the MultiStorageClient helpers.
             from megatron.core.msc_utils import open_file
         except ImportError:
             open_file = open
@@ -482,6 +471,49 @@ def _load_iteration(tracker_path: str):
         torch.distributed.all_reduce(iters_cuda, op=torch.distributed.ReduceOp.MAX)
         iteration = iters_cuda[0].item()
     return iteration
+
+
+def _reload_offloaded_ple_tables(args, models, load_arg: str = 'mcore_model') -> int:
+    """Reload frozen CPU-offloaded PLE n-gram host tables from HF dir after Megatron distcp load."""
+    if not models:
+        return 0
+    bridge = getattr(getattr(models[0], 'config', None), 'bridge', None)
+    if not hasattr(bridge, 'load_offloaded_ple_tables'):
+        return 0
+    expected_ple_targets = 0
+    for mg_model in models:
+        for module in mg_model.modules():
+            ple = getattr(module, 'ple', None)
+            ple_emb = getattr(ple, 'ple_embedding', None) if ple is not None else None
+            if (ple_emb is not None and getattr(ple_emb, 'cpu_offload', False)
+                    and not getattr(ple_emb, '_host_table_loaded', True)
+                    and getattr(module, 'layer_number', None) is not None):
+                expected_ple_targets += 1
+    if expected_ple_targets == 0:
+        return 0
+    model_dir = getattr(args, 'model_dir', None)
+    if not model_dir:
+        model_info = getattr(args, 'model_info', None)
+        model_dir = getattr(model_info, 'model_dir', None)
+    if load_arg == 'mcore_ref_model' and getattr(args, 'ref_model', None):
+        ref_model = args.ref_model
+        if os.path.isdir(ref_model):
+            model_dir = ref_model
+        elif ref_model != getattr(args, 'model', None):
+            model_dir = safe_snapshot_download(
+                ref_model,
+                use_hf=getattr(args, 'use_hf', None),
+                hub_token=getattr(args, 'hub_token', None),
+            )
+    if not model_dir:
+        raise RuntimeError(f'Found {expected_ple_targets} unloaded CPU-offloaded PLE table(s) after loading '
+                           f'Megatron checkpoint ({load_arg}), but could not resolve an HF model directory '
+                           '(`args.model_dir` / `args.model_info.model_dir`) to reload them from.')
+    loaded_ple_tables = bridge.load_offloaded_ple_tables(models, model_dir)
+    if loaded_ple_tables < expected_ple_targets:
+        raise RuntimeError(f'Expected to reload {expected_ple_targets} CPU-offloaded PLE table(s) from '
+                           f'{model_dir!r}, but `load_offloaded_ple_tables` only loaded {loaded_ple_tables}.')
+    return loaded_ple_tables
 
 
 def load_mcore_checkpoint(args,
@@ -581,11 +613,7 @@ def load_mcore_checkpoint(args,
     if fsdp_dtensor:
         state_dict = fsdp_checkpoint.load_checkpoint(args, sharded_state_dict, models[0], checkpoint_dir)
     else:
-        if mcore_017:
-            load_strategy = TorchDistLoadShardedStrategy()
-        else:
-            from megatron.core.dist_checkpointing.serialization import get_default_load_sharded_strategy
-            load_strategy = get_default_load_sharded_strategy(checkpoint_dir)
+        load_strategy = TorchDistLoadShardedStrategy()
 
         load_strategy = FullyParallelLoadStrategyWrapper(load_strategy,
                                                          mpu.get_data_parallel_group(with_context_parallel=True))
@@ -603,6 +631,9 @@ def load_mcore_checkpoint(args,
             if f'model{i}' not in state_dict:
                 continue
             m.load_state_dict(state_dict[f'model{i}'])
+
+    if not peft_format and models:
+        _reload_offloaded_ple_tables(args, models, load_arg=load_arg)
 
     if not finetune and not no_load_optim:
         if optimizer is not None:
@@ -671,6 +702,11 @@ def _ensure_fsdp_tensor_parallel_attributes(args, model) -> None:
 
 
 def wrap_model(args, models, wrap_with_ddp: bool = True):
+    if getattr(args, 'use_megatron_fsdp', False) and is_torch_npu_available():
+        from swift.model.npu_patch.megatron_fsdp import patch_megatron_fsdp_optimizer
+        patch_megatron_fsdp_optimizer(
+            use_precision_aware_optimizer=getattr(args, 'use_precision_aware_optimizer', False))
+
     # Set tensor model parallel attributes if not set.
     # Only parameters that are already tensor model parallel have these
     # attributes set for them. We should make sure the default attributes
